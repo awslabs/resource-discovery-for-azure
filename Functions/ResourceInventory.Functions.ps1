@@ -121,6 +121,79 @@ Function Global:Protect-DiagnosticText([string]$Text, [System.Collections.IDicti
     return $Result
 }
 
+# Rename every empty-string property KEY ("": ...) in JSON text, so
+# ConvertFrom-Json can read it. Every JSON string is matched whole, escapes
+# included, from the start of the text, so the scan never starts inside a
+# string: an empty string value, or "": inside a string or a key, is left
+# alone. Each key that is exactly "" gets a name of its own within its
+# object: _rda_emptykey, then _rda_emptykey1, _rda_emptykey2 and so on,
+# skipping any of these names the text already holds in any letter case,
+# also when spelled with \u escapes (ConvertFrom-Json refuses two names that
+# differ only in case). So a renamed key never meets another key of the same
+# name and no value is dropped. -Count, when given, is set to the number of
+# keys renamed. Text with no empty key is returned unchanged.
+function Protect-AzGraphEmptyKey
+{
+    param([string]$Json, [ref]$Count)
+    if ($null -ne $Count) { $Count.Value = 0 }
+    if ($Json -notmatch '""\s*:') { return $Json }
+    # The numbers already used after _rda_emptykey in the text ('' for the bare
+    # name), read once, so a page with many empty keys is not searched again
+    # for each one.
+    $Used = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $UsedPattern = [regex]::new('_rda_emptykey([0-9]*)', [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    $EscapePair = [regex]::new('\\(?:u([0-9a-fA-F]{4})|(.))')
+    $DecodePair = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($Pair)
+        if ($Pair.Groups[1].Success) { return [string][char][System.Convert]::ToInt32($Pair.Groups[1].Value, 16) }
+        return $Pair.Groups[2].Value
+    }
+    foreach ($Taken in $UsedPattern.Matches($Json)) { [void]$Used.Add($Taken.Groups[1].Value) }
+    # A JSON string can spell any letter as \uXXXX, so a string that holds one
+    # is also read decoded. The strings are read in order with the same pattern
+    # as the rename below, so the scan never starts inside a string; only a \u
+    # escape can spell a letter, digit or _.
+    foreach ($Escaped in [regex]::Matches($Json, '"(?:[^"\\]|\\.)*"'))
+    {
+        if ($Escaped.Value.IndexOf('\u', [System.StringComparison]::Ordinal) -lt 0) { continue }
+        # Each escape pair is read in order from the string's start, so an
+        # escaped backslash is never taken as the start of another escape. A
+        # lone surrogate (\ud800) becomes one character here; ConvertFrom-Json
+        # reads it as U+FFFD. Neither is part of the names this looks for.
+        $Decoded = $EscapePair.Replace($Escaped.Value, $DecodePair)
+        foreach ($Taken in $UsedPattern.Matches($Decoded)) { [void]$Used.Add($Taken.Groups[1].Value) }
+    }
+    # One counter per object, so the name an empty key gets does not depend on
+    # the empty keys of other objects on the page (only on the names the text
+    # already holds). A '{' or '}' outside a string opens or closes an object;
+    # inside a string it is read as part of that string.
+    # $Free holds the free names in order, found once for the whole page, so
+    # the k-th empty key of any object takes $Free[k] without a new search.
+    $Open = [System.Collections.Generic.Stack[int]]::new()
+    $Free = [System.Collections.Generic.List[string]]::new()
+    $State = @{ Renamed = 0; Next = 0 }
+    $Result = [regex]::Replace($Json, '"(?:[^"\\]|\\.)*"(\s*:)?|[{}]', {
+            param($Match)
+            if ($Match.Value -ceq '{') { $Open.Push(0); return $Match.Value }
+            if ($Match.Value -ceq '}') { if ($Open.Count -gt 0) { [void]$Open.Pop() }; return $Match.Value }
+            # A string followed by ':' is a key; it is empty when its closing
+            # quote comes right after its opening one.
+            if (-not $Match.Groups[1].Success -or -not $Match.Value.StartsWith('""', [System.StringComparison]::Ordinal)) { return $Match.Value }
+            $Index = if ($Open.Count -gt 0) { $Open.Pop() } else { 0 }
+            while ($Free.Count -le $Index)
+            {
+                $Number = if ($State.Next -eq 0) { '' } else { $State.Next.ToString([System.Globalization.CultureInfo]::InvariantCulture) }
+                $State.Next++
+                if (-not $Used.Contains($Number)) { $Free.Add($Number) }
+            }
+            $Open.Push($Index + 1)
+            $State.Renamed++
+            return ('"_rda_emptykey' + $Free[$Index] + '"' + $Match.Groups[1].Value)
+        })
+    if ($null -ne $Count) { $Count.Value = $State.Renamed }
+    return $Result
+}
+
 # Runs `az graph query` and returns the parsed JSON result. Azure CLI
 # failures (expired auth, throttling, a malformed KQL string, a transient
 # ARM error) print to stderr and exit non-zero, but the previous call sites
@@ -205,14 +278,28 @@ function Invoke-AzGraphQuerySafe
     $Text = $StdOut -join "`n"
     if ($Lowercase) { $Text = $Text.ToLower() }
 
+    # ConvertFrom-Json cannot read a property whose name is empty without
+    # -AsHashtable, which would change the type of every result. Azure keeps
+    # some user content as written, so a resource can hold such a name (a Logic
+    # App HTTP action header with no name gives "": "application/json"), and
+    # that one resource made the whole page, and so the whole subscription,
+    # fail. The empty names are renamed first, so every resource is kept.
+    $EmptyKeyCount = 0
+    $Text = Protect-AzGraphEmptyKey -Json $Text -Count ([ref]$EmptyKeyCount)
+
     try
     {
-        return ($Text | ConvertFrom-Json -ErrorAction Stop)
+        $Parsed = ($Text | ConvertFrom-Json -ErrorAction Stop)
     }
     catch
     {
         throw ("az graph query returned output that could not be parsed as JSON: {0}`nRaw output: {1}" -f $_.Exception.Message, $Text)
     }
+    if ($EmptyKeyCount -gt 0)
+    {
+        Write-Log -Message ("Resource Graph returned {0} property name(s) that are empty. Each was renamed to _rda_emptykey, or _rda_emptykey with a number, and the page was read with every resource kept." -f $EmptyKeyCount) -Severity 'Warning'
+    }
+    return $Parsed
 }
 
 

@@ -39,10 +39,11 @@ BeforeAll {
 
     # Child-process harness. Scenario 'ok' reads every page. 'emptykey' gives the
     # last resource a property whose name is empty, which ConvertFrom-Json cannot
-    # read, so the second page cannot be parsed. 'toolarge' fails the second page
-    # with ResponsePayloadTooLarge six times and then answers, so the run also ends
-    # when every failed call is retried. The retry backoff and the pause between
-    # pages do not wait, so the suite runs in seconds.
+    # read as written; the page must still be read with every resource. 'badjson'
+    # returns a second page that is cut off, so it cannot be parsed. 'toolarge'
+    # fails the second page with ResponsePayloadTooLarge six times and then answers,
+    # so the run also ends when every failed call is retried. The retry backoff and
+    # the pause between pages do not wait, so the suite runs in seconds.
     $script:Harness = Join-Path $script:WorkDir 'run.ps1'
     @'
 param([string]$Tree, [string]$Out, [string]$Scenario, [string]$StateDir, [switch]$RunAllSubs)
@@ -81,6 +82,7 @@ function global:az
             Write-Error 'ERROR: (ResponsePayloadTooLarge) Response payload size is 17000000, and has exceeded the limit of 16777216.' -ErrorAction Continue
             return
         }
+        if ($Global:HScenario -eq 'badjson' -and $Skip -ge 1000) { return '{"data":[{"id":"/subscriptions/' }
         $Rows = [System.Collections.Generic.List[object]]::new()
         for ($i = $Skip; $i -lt [math]::Min($Skip + 1000, 1001); $i++) { $Rows.Add((New-StandInPublicIp -Index $i -EmptyKey:($Global:HScenario -eq 'emptykey' -and $i -eq 1000))) }
         return (@{ data = @($Rows); count = $Rows.Count } | ConvertTo-Json -Depth 8 -Compress)
@@ -201,8 +203,26 @@ Describe 'Direct run: a Resource Graph page that cannot be read' {
         @($Inventory.PublicIP).Count | Should -Be 1001
     }
 
-    It 'stops with exit 1 and writes no report when a page cannot be parsed' {
+    It 'writes the report with every resource when one has a property whose name is empty' {
         $Run = Invoke-DiscoveryRun -Scenario 'emptykey'
+        $Run.ProcessExit | Should -Be 0 -Because $Run.Console
+        $Run.Console | Should -MatchExactly 'returned 1 property name\(s\) that are empty'
+        $Run.Console | Should -Not -MatchExactly 'could not be parsed as JSON'
+        $Run.Zip.Count | Should -Be 1
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($Run.Zip[0].FullName)
+        try
+        {
+            $Entry = @($Zip.Entries | Where-Object { $_.Name.StartsWith('Inventory_', [System.StringComparison]::Ordinal) -and $_.Name.EndsWith('.json', [System.StringComparison]::Ordinal) })[0]
+            $Reader = [System.IO.StreamReader]::new($Entry.Open())
+            try { $Inventory = $Reader.ReadToEnd() | ConvertFrom-Json } finally { $Reader.Dispose() }
+        }
+        finally { $Zip.Dispose() }
+        @($Inventory.PublicIP).Count | Should -Be 1001
+        @($Inventory.PublicIP | Where-Object { $_.Name -eq 'pip-demo-1000' }).Count | Should -Be 1
+    }
+
+    It 'stops with exit 1 and writes no report when a page cannot be parsed' {
+        $Run = Invoke-DiscoveryRun -Scenario 'badjson'
         $Run.ProcessExit | Should -Be 1 -Because $Run.Console
         $Run.Console | Should -Match 'could not be parsed as JSON'
         $Run.Console | Should -Match 'Resource discovery failed'
@@ -224,8 +244,15 @@ Describe 'Direct run: a Resource Graph page that cannot be read' {
 
 Describe 'Under -RunAllSubs: the failure reaches the wrapper with its reason' {
 
-    It 'passes on the parse failure to the caller and writes no report' {
+    It 'returns with no error and writes the report when a resource has a property whose name is empty' {
         $Run = Invoke-DiscoveryRun -Scenario 'emptykey' -RunAllSubs
+        $Run.State.Caught | Should -BeNullOrEmpty -Because $Run.Console
+        $Run.State.ExitCode | Should -Be 0 -Because $Run.Console
+        $Run.Zip.Count | Should -Be 1
+    }
+
+    It 'passes on the parse failure to the caller and writes no report' {
+        $Run = Invoke-DiscoveryRun -Scenario 'badjson' -RunAllSubs
         $Run.State.Caught | Should -Match 'could not be parsed as JSON' -Because $Run.Console
         $Run.Html.Count | Should -Be 0
         $Run.Zip.Count | Should -Be 0

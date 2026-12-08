@@ -637,3 +637,202 @@ function Compress-RdaReportArchive
         }
     }
 }
+
+# Get-UsageAggregates returns no Marketplace usage, so Claude and other partner models
+# come from the Microsoft.Consumption/marketplaces API. Claude consumption-unit records
+# name their model and token type only in their tags.
+function ConvertTo-MarketplaceConsumptionRow
+{
+    param(
+        [Parameter(Mandatory)] $Record,
+        [hashtable] $DeploymentSkus = @{},
+        [switch] $Obfuscate
+    )
+
+    $Properties = $Record.properties
+    if ([string]::IsNullOrWhiteSpace($Properties.meterId)) { return $null }
+
+    $Tags = [ordered]@{}
+    if ($null -ne $Record.tags)
+    {
+        foreach ($Tag in $Record.tags.psobject.Properties)
+        {
+            if (-not $Obfuscate.IsPresent -or $Tag.Name -in @('model', 'usage_type'))
+            {
+                $Tags[$Tag.Name] = [string]$Tag.Value
+            }
+        }
+    }
+
+    $ResourceId = [string]$Properties.instanceId
+    $DeploymentSku = ''
+    $Deployment = if ($null -ne $Record.tags) { $Record.tags.deployment } else { $null }
+    if (-not [string]::IsNullOrEmpty($ResourceId) -and -not [string]::IsNullOrEmpty($Deployment))
+    {
+        $Key = ('{0}/deployments/{1}' -f $ResourceId, $Deployment).ToLowerInvariant()
+        if ($DeploymentSkus.ContainsKey($Key)) { $DeploymentSku = $DeploymentSkus[$Key] }
+    }
+
+    $OfferName = [string]$Properties.offerName
+    $InstanceData = [PSCustomObject]@{
+        'Microsoft.Resources' = [PSCustomObject]@{
+            ResourceUri    = $ResourceId
+            Location       = ''
+            additionalInfo = [PSCustomObject]@{}
+        }
+    }
+
+    [PSCustomObject]@{
+        InstanceData       = $InstanceData | ConvertTo-Json -Compress -Depth 5
+        MeterCategory      = 'SaaS'
+        MeterId            = [string]$Properties.meterId
+        MeterName          = ('{0} - {1} - {2}' -f $OfferName, $Properties.planName, $Properties.meterId)
+        MeterRegion        = ''
+        MeterSubCategory   = $OfferName
+        Quantity           = $Properties.consumedQuantity
+        Unit               = [string]$Properties.unitOfMeasure
+        UsageStartTime     = $Properties.usageStart
+        UsageEndTime       = $Properties.usageEnd
+        ResourceId         = $ResourceId
+        ResourceLocation   = ''
+        ConsumptionMeter   = ''
+        ReservationId      = ''
+        ReservationOrderId = ''
+        Tags               = if ($Tags.Count -gt 0) { $Tags | ConvertTo-Json -Compress } else { '' }
+        DeploymentSku      = $DeploymentSku
+    }
+}
+
+function Invoke-ArmGetAllPages
+{
+    param([Parameter(Mandatory)] [string] $Path)
+
+    $Records = [System.Collections.Generic.List[object]]::new()
+    $Response = Invoke-AzRestMethod -Method GET -Path $Path -ErrorAction Stop
+    while ($true)
+    {
+        if ($Response.StatusCode -ne 200)
+        {
+            throw ("GET {0} returned HTTP {1}: {2}" -f $Path, $Response.StatusCode, $Response.Content)
+        }
+
+        $Body = $Response.Content | ConvertFrom-Json -Depth 50
+        foreach ($Item in @($Body.value)) { if ($null -ne $Item) { $Records.Add($Item) } }
+        if ([string]::IsNullOrEmpty($Body.nextLink)) { break }
+        $Response = Invoke-AzRestMethod -Method GET -Uri $Body.nextLink -ErrorAction Stop
+    }
+
+    return , $Records
+}
+
+function Get-FoundryAccountDetails
+{
+    param([string[]] $AccountIds)
+
+    $Details = @{ DeploymentSkus = @{}; Locations = @{} }
+    foreach ($AccountId in @($AccountIds | Where-Object { -not [string]::IsNullOrEmpty($_) } | Sort-Object -Unique))
+    {
+        try
+        {
+            $Account = Invoke-AzRestMethod -Method GET -Path ('{0}?api-version=2024-10-01' -f $AccountId) -ErrorAction Stop
+            if ($Account.StatusCode -eq 200)
+            {
+                $Details.Locations[$AccountId.ToLowerInvariant()] = [string]($Account.Content | ConvertFrom-Json -Depth 20).location
+            }
+
+            foreach ($Deployment in (Invoke-ArmGetAllPages -Path ('{0}/deployments?api-version=2024-10-01' -f $AccountId)))
+            {
+                $Details.DeploymentSkus[('{0}/deployments/{1}' -f $AccountId, $Deployment.name).ToLowerInvariant()] = [string]$Deployment.sku.name
+            }
+        }
+        catch
+        {
+            Write-Log -Message ("Marketplace consumption: could not read the Foundry account {0}, so its region or deployment types are left blank: {1}" -f $AccountId, $_.Exception.Message) -Severity 'Warning'
+        }
+    }
+
+    return $Details
+}
+
+function Get-MarketplaceConsumptionRows
+{
+    param(
+        [Parameter(Mandatory)] [string] $SubscriptionId,
+        [string] $SubscriptionName,
+        [Parameter(Mandatory)] [datetime] $Start,
+        [Parameter(Mandatory)] [datetime] $End
+    )
+
+    try
+    {
+        $Filter = [uri]::EscapeDataString(("properties/usageStart ge '{0:yyyy-MM-ddTHH:mm:ssZ}' and properties/usageEnd le '{1:yyyy-MM-ddTHH:mm:ssZ}'" -f $Start, $End))
+        $Records = Invoke-ArmGetAllPages -Path ("/subscriptions/{0}/providers/Microsoft.Consumption/marketplaces?api-version=2024-08-01&`$filter={1}" -f $SubscriptionId, $Filter)
+    }
+    catch
+    {
+        Write-Log -Message ("Marketplace consumption: could not read Marketplace usage for {0}, so Claude and other Marketplace models are missing from its consumption: {1}" -f $SubscriptionName, $_.Exception.Message) -Severity 'Warning'
+        return , [System.Collections.Generic.List[object]]::new()
+    }
+
+    $Accounts = Get-FoundryAccountDetails -AccountIds @($Records | ForEach-Object { $_.properties.instanceId })
+    $Rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($Record in $Records)
+    {
+        $Row = ConvertTo-MarketplaceConsumptionRow -Record $Record -DeploymentSkus $Accounts.DeploymentSkus -Obfuscate:$Obfuscate.IsPresent
+        if ($null -eq $Row) { continue }
+
+        if (-not [string]::IsNullOrEmpty($ResourceGroup) -and -not $Row.ResourceId.ToLowerInvariant().Contains('/' + $ResourceGroup.ToLowerInvariant() + '/'))
+        {
+            continue
+        }
+
+        $Row | Add-Member -MemberType NoteProperty -Name RawResourceId -Value $Row.ResourceId
+        $Location = $Accounts.Locations[[string]$Row.ResourceId.ToLowerInvariant()]
+        if (-not [string]::IsNullOrEmpty($Location))
+        {
+            $Row.ResourceLocation = $Location
+            $Instance = $Row.InstanceData | ConvertFrom-Json
+            $Instance.'Microsoft.Resources'.Location = $Location
+            $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+        }
+
+        if ($Obfuscate.IsPresent -and -not [string]::IsNullOrEmpty($Row.ResourceId))
+        {
+            $RawUri = $Row.ResourceId
+            if (-not $ResourceIdDictionary.ContainsKey($RawUri))
+            {
+                $ResourceIdDictionary[$RawUri] = Get-ObfuscatedResourceId -ResourceId $RawUri
+            }
+            $Row.ResourceId = $ResourceIdDictionary[$RawUri]
+            $Instance = $Row.InstanceData | ConvertFrom-Json
+            $Instance.'Microsoft.Resources'.ResourceUri = $Row.ResourceId
+            $Row.InstanceData = $Instance | ConvertTo-Json -Compress -Depth 5
+        }
+
+        $Rows.Add($Row)
+    }
+
+    Write-Log -Message ("Marketplace records found: {0}..." -f $Rows.Count) -Severity 'Info'
+    return , $Rows
+}
+
+function Get-MarketplaceUsageKey
+{
+    param([string] $ResourceId, [string] $MeterId)
+
+    return ('{0}|{1}' -f $ResourceId, $MeterId).ToLowerInvariant()
+}
+
+function Export-MarketplaceConsumption
+{
+    param([object[]] $Rows)
+
+    $Rows = @($Rows)
+    if ($Rows.Count -gt 0)
+    {
+        $Rows | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku |
+            Export-Csv $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
+    }
+
+    return $Rows.Count
+}

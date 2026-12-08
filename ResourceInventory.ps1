@@ -1823,6 +1823,13 @@ function ExecuteInventoryProcessing()
             $ConsumptionFailureMessage = $null
             $ConsumptionPageIndex = 0
 
+            $MarketplaceRows = Get-MarketplaceConsumptionRows -SubscriptionId $sub.Id -SubscriptionName $sub.Name -Start $ReportedStartTime -End $ReportedEndTime
+            $MarketplaceUsageKeys = [System.Collections.Generic.HashSet[string]]::new()
+            foreach ($MarketplaceRow in $MarketplaceRows)
+            {
+                $null = $MarketplaceUsageKeys.Add((Get-MarketplaceUsageKey -ResourceId $MarketplaceRow.RawResourceId -MeterId $MarketplaceRow.MeterId))
+            }
+
             try
             {
                 do
@@ -1872,6 +1879,12 @@ function ExecuteInventoryProcessing()
                             {
                                 continue;
                             }
+                        }
+
+                        if ([string]::IsNullOrEmpty($UsageDataExport[$Item].MeterCategory) -and
+                            $MarketplaceUsageKeys.Contains((Get-MarketplaceUsageKey -ResourceId $InstanceInfo.'Microsoft.Resources'.resourceUri -MeterId $UsageDataExport[$Item].MeterId)))
+                        {
+                            continue
                         }
 
                         $UsageDataExport[$Item] | Add-Member -MemberType NoteProperty -Name ResourceId -Value NotSet
@@ -1955,9 +1968,11 @@ function ExecuteInventoryProcessing()
                         $NewUsageDataExport.Add($UsageDataExport[$Item]) | Out-Null
                     }
 
-                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId | Export-Csv $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
+                    $NewUsageDataExport | Select-Object InstanceData, MeterCategory, MeterId, MeterName, MeterRegion, MeterSubCategory, Quantity, Unit, UsageStartTime, UsageEndTime, ResourceId, ResourceLocation, ConsumptionMeter, ReservationId, ReservationOrderId, Tags, DeploymentSku | Export-Csv $Global:ConsumptionFileCsv -Encoding utf8 -Append -NoTypeInformation
 
                 } while ('ContinuationToken' -in $UsageData.psobject.properties.name -and $UsageData.ContinuationToken)
+
+                $ConsumptionRecordsThisSub += Export-MarketplaceConsumption -Rows $MarketplaceRows
             }
             catch
             {
@@ -2399,7 +2414,7 @@ if ($ConsumptionCreated)
 
 if ($SkipConsumption.IsPresent -or !$ConsumptionCreated -or $ConsumptionEmpty)
 {
-    "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId" | Out-File $Global:ConsumptionFileCsv -Encoding utf8
+    "InstanceData,MeterCategory,MeterId,MeterName,MeterRegion,MeterSubCategory,Quantity,Unit,UsageStartTime,UsageEndTime,ResourceId,ResourceLocation,ConsumptionMeter,ReservationId,ReservationOrderId,Tags,DeploymentSku" | Out-File $Global:ConsumptionFileCsv -Encoding utf8
 }
 
 # Only JSON files named with this run's stamp go into the zip. With -OutputDirectory

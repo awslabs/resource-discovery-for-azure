@@ -25,6 +25,32 @@ Per subscription, the collector:
 - Writes each page to the CSV as it goes (`Export-Csv -Append`), so rows are
   flushed incrementally rather than held in memory to the end.
 
+### Marketplace usage
+
+`Get-UsageAggregates` returns no Azure Marketplace usage, so models sold through
+Marketplace, such as Anthropic Claude in Microsoft Foundry, would be missing. After
+the usage pages for a subscription, RDA reads the same window from the
+**`Microsoft.Consumption/marketplaces`** API and appends one row per Marketplace
+usage record:
+
+- `MeterCategory` is `SaaS`, `MeterSubCategory` is the offer name, and `MeterName`
+  is `<offer> - <plan> - <meter>`.
+- `MeterId` is the Marketplace meter ID, such as `claude-consumption-units`.
+- `ResourceId` is the Foundry account the usage belongs to, and `ResourceLocation`
+  is that account's region.
+- `Tags` holds the record's tags as JSON. Claude consumption-unit records name the
+  model and token type only there, for example
+  `{"model":"claude-sonnet-5","usage_type":"input-tokens"}`.
+- `DeploymentSku` is the type of the model deployment the `deployment` tag names,
+  such as `GlobalStandard` or `DataZoneStandard`, read from the Foundry account.
+
+`Get-UsageAggregates` also returns the same usage as bare rows with only a meter ID
+and no category, name or unit. RDA skips those rows when a Marketplace row covers the
+same resource and meter, so the usage isn't counted twice. Records without a meter,
+such as the monthly plan subscription, are skipped. If the
+Marketplace API can't be read, RDA logs a warning and the rest of the consumption is
+kept.
+
 ### Authentication pre-check
 
 Before paging, the phase verifies a usable Azure context/token exists
@@ -49,8 +75,9 @@ crash](#recovering-from-a-consumption-crash)).
 
 ## The columns
 
-The CSV has 15 columns. Ten come straight from each usage-aggregation record;
-five are derived from the `InstanceData` JSON on each record.
+The CSV has 17 columns. Ten come straight from each usage-aggregation record;
+five are derived from the `InstanceData` JSON on each record; the last two are set
+only on Marketplace rows.
 
 | Column | Source | Meaning |
 |--------|--------|---------|
@@ -69,6 +96,8 @@ five are derived from the `InstanceData` JSON on each record.
 | `ConsumptionMeter` | `InstanceData.Microsoft.Resources.additionalInfo.ConsumptionMeter` | Meter identifier from the resource's additional info (may be empty). |
 | `ReservationId` | `additionalInfo.ReservationId` | Reservation the usage was applied to, if any. Masked to `obfuscated` under `-Obfuscate`. |
 | `ReservationOrderId` | `additionalInfo.ReservationOrderId` | Reservation order, if any. Masked to `obfuscated` under `-Obfuscate`. |
+| `Tags` | Marketplace record tags | JSON of the record's tags. Under `-Obfuscate` only `model` and `usage_type` are kept. Empty on other rows. |
+| `DeploymentSku` | Foundry model deployment | Deployment type of the Marketplace usage, such as `GlobalStandard`. Empty on other rows or when the deployment can't be read. |
 
 ## What is NOT included
 
